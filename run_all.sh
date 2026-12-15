@@ -49,7 +49,15 @@ rm -f /tmp/mysql_benchmark.pid /tmp/iostat.pid /tmp/vmstat.pid /tmp/mpstat.pid /
       /tmp/thread_status_thpool.pid /tmp/thread_status_thr.pid
 echo "Cleanup done."
 
-./run_pt.sh
+# pt-summary goes to the same results directory as run_metrics.sh (--log-dir)
+LOG_BASE="benchmark_logs"
+for arg in "$@"; do
+    case "$arg" in
+        --log-dir=*) LOG_BASE="${arg#*=}" ;;
+    esac
+done
+
+./run_pt.sh "$LOG_BASE"
 
 echo ""
 echo "=========================================================================="
@@ -62,9 +70,7 @@ echo "==========================================================================
 echo "All benchmarks completed!"
 echo "=========================================================================="
 echo ""
-echo "Results saved to:"
-echo "  - benchmark_logs/ (binlog disabled)"
-echo "  - benchmark_logs_binlog/ (binlog enabled)"
+echo "Results saved to: ${LOG_BASE}/"
 echo ""
 echo "Next steps:"
 echo "  1. Generate reports:"

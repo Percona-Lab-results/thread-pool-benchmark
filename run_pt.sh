@@ -1,13 +1,18 @@
 #!/bin/bash
 # run_pt.sh
 # Downloads and sets up Percona Toolkit utilities for benchmarking
+#
+# Usage: ./run_pt.sh [<log dir>]   (default: benchmark_logs)
 
 echo "=========================================="
 echo "Setting up Percona Toolkit utilities"
 echo "=========================================="
 
-# Create benchmark_logs directory if it doesn't exist
-mkdir -p benchmark_logs
+LOG_BASE="${1:-benchmark_logs}"
+LOG_BASE="${LOG_BASE%/}"
+
+# Create the results directory if it doesn't exist
+mkdir -p "$LOG_BASE"
 
 # Download pt-summary if not present
 if [ ! -f ./pt-summary ]; then
@@ -42,8 +47,8 @@ fi
 # Run pt-summary and generate reports
 echo ""
 echo "Generating pt-summary reports..."
-SUMMARY_FULL="benchmark_logs/pt-summary-full.txt"
-SUMMARY_BRIEF="benchmark_logs/pt-summary-brief.txt"
+SUMMARY_FULL="${LOG_BASE}/pt-summary-full.txt"
+SUMMARY_BRIEF="${LOG_BASE}/pt-summary-brief.txt"
 ./pt-summary > "$SUMMARY_FULL"
 
 if [[ ! -f "$SUMMARY_FULL" ]]; then

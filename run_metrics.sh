@@ -6,6 +6,8 @@
 #                         [--thread-list=<n,n,...>] [--pool-size-list=<n,n,...>]
 #                         [--thread-pool-size-list=<off|n,...>] [--cpu-freq=<MHz>]
 #                         [--runs=<n>] [--run-start=<n>] [--datadir=<path>]
+#                         [--tp-oversub-list=<n,n,...>] [--bench-user=root|bench|both]
+#                         [--log-dir=<path>]
 #
 # Arguments:
 #   --server-dir=<path>  - (Required) Path to the server installation directory.
@@ -31,22 +33,38 @@
 #                          "run<N>_" to the results file names
 #   --datadir=<path>     - (Optional) Base directory for MySQL data directories; must be
 #                          on NVMe storage (default: /home/bogdan.degtyariov/servers/data)
+#   --tp-oversub-list=<list> - (Optional) Comma-separated thread_pool_oversubscribe values
+#                          combined with each numeric thread pool size (default: 2,3,4)
+#   --bench-user=<mode>  - (Optional) Account sysbench measurement runs connect as:
+#                          root  - the root account (default; file names unchanged)
+#                          bench - non-root user 'bench' with ALL PRIVILEGES on the
+#                                  benchmark database only (no global privileges)
+#                          both  - alternate root and bench passes for every thread
+#                                  count and run (root first)
+#                          With bench/both, "_<user>" is added to result file names
+#                          after the thread pool label. Data load, warmup and all
+#                          monitoring connections always use root.
+#   --log-dir=<path>     - (Optional) Results base directory (default: ./benchmark_logs)
 #
 # Thread pool sweep (per buffer pool tier, when the server supports a thread pool),
 # overridden by --thread-pool-size-list:
 #   - disabled (thread_handling = one-thread-per-connection)
 #   - thread_pool_size in {40, 80, 120, 160}, each with thread_pool_oversubscribe in {2, 3, 4}
+#     (oversubscribe values overridden by --tp-oversub-list)
 #
 # Examples:
 #   ./run_metrics.sh --server-dir=~/servers/Percona-Server-8.4.10-10-Linux.x86_64.glibc2.35
 #   ./run_metrics.sh --server-dir=~/servers/mysql-9.7.0-linux-glibc2.28-x86_64
 #   ./run_metrics.sh --server-dir=... --table-rows=500K --warmup=60 --duration=120
 #   ./run_metrics.sh --server-dir=... --thread-list=32,64,128 --pool-size-list=12
+#   ./run_metrics.sh --server-dir=... --pool-size-list=32 --thread-pool-size-list=10 \
+#                    --tp-oversub-list=4 --bench-user=both --runs=2 --log-dir=./benchmark_logs_rootuser
 
 # --- VARIABLES ---
 DB_HOST="127.0.0.1"
 DB_USER="root"
 DB_PASS="password"
+BENCH_USER_NAME="bench"          # non-root account for --bench-user=bench|both
 DB_DATABASE="sbtest"
 DB_PORT="3306"
 DB_SOCKET="/tmp/mysql_benchmark.sock"
@@ -129,6 +147,8 @@ SERVER_DIR=""
 CPU_FREQ_MHZ="2400"
 NUM_RUNS="1"
 RUN_START="1"
+BENCH_USER_MODE="root"
+BENCH_DIR="./benchmark_logs"
 
 for arg in "$@"; do
     case "$arg" in
@@ -143,6 +163,9 @@ for arg in "$@"; do
         --thread-list=*)    LIST=$(parse_int_list "${arg#*=}") || exit 1; THREADS=($LIST) ;;
         --pool-size-list=*) LIST=$(parse_int_list "${arg#*=}") || exit 1; POOL_SIZES=($LIST) ;;
         --thread-pool-size-list=*) LIST=$(parse_tp_list "${arg#*=}") || exit 1; TP_SIZES=($LIST) ;;
+        --tp-oversub-list=*) LIST=$(parse_int_list "${arg#*=}") || exit 1; TP_OVERSUBS=($LIST) ;;
+        --bench-user=*)  BENCH_USER_MODE="${arg#*=}" ;;
+        --log-dir=*)     BENCH_DIR="${arg#*=}"; BENCH_DIR="${BENCH_DIR%/}" ;;
         -h|--help)       usage ;;
         *) echo "ERROR: Unknown argument: $arg" >&2; usage ;;
     esac
@@ -151,6 +174,18 @@ done
 if [ -z "$SERVER_DIR" ]; then
     echo "ERROR: --server-dir is required" >&2
     usage
+fi
+
+# Accounts the measurement runs connect as, in pass order
+case "$BENCH_USER_MODE" in
+    root)  BENCH_USERS=(root) ;;
+    bench) BENCH_USERS=(bench) ;;
+    both)  BENCH_USERS=(root bench) ;;
+    *) echo "ERROR: Invalid --bench-user: $BENCH_USER_MODE (expected root, bench or both)" >&2; usage ;;
+esac
+if [ -z "$BENCH_DIR" ]; then
+    echo "ERROR: --log-dir requires a non-empty path" >&2
+    exit 1
 fi
 
 SERVER_DIR="${SERVER_DIR%/}"
@@ -239,6 +274,8 @@ echo "Server dir:  $SERVER_DIR"
 echo "Datadir:     $DATADIR_BASE (NVMe disk: $NVME_DISK)"
 echo "CPU freq:    ${CPU_FREQ_MHZ} MHz"
 echo "Thread pool: sweep over ${TP_CONFIGS[*]} (size x oversubscribe)"
+echo "Bench user:  ${BENCH_USER_MODE} (${BENCH_USERS[*]})"
+echo "Log dir:     ${BENCH_DIR}"
 
 MYSQLD="${SERVER_DIR}/bin/mysqld"
 MYSQL_CLIENT="${SERVER_DIR}/bin/mysql"
@@ -368,8 +405,6 @@ stop_server
 
 # --- DETECT VERSION & VENDOR ---
 echo "Starting server to detect version..."
-
-BENCH_DIR="./benchmark_logs"
 
 echo "Removing old config if exists: $CONFIG_PATH"
 rm -rf "$CONFIG_PATH"
@@ -862,6 +897,23 @@ stop_metrics() {
 trap 'stop_metrics; stop_server' EXIT
 trap 'stop_metrics; stop_server; exit 1' INT TERM
 
+# Non-root benchmark account: full rights on the benchmark database only.
+# Same password and default auth plugin as root; 'localhost' for the socket,
+# '127.0.0.1' for TCP.
+create_bench_user() {
+  echo ">>> Creating non-root user '${BENCH_USER_NAME}' (ALL ON ${DB_DATABASE}.*)..."
+  "$MYSQL_CLIENT" --socket="$DB_SOCKET" -u"$DB_USER" -p"$DB_PASS" -e "
+    CREATE USER IF NOT EXISTS '${BENCH_USER_NAME}'@'localhost' IDENTIFIED BY '${DB_PASS}';
+    CREATE USER IF NOT EXISTS '${BENCH_USER_NAME}'@'127.0.0.1' IDENTIFIED BY '${DB_PASS}';
+    GRANT ALL PRIVILEGES ON \`${DB_DATABASE}\`.* TO '${BENCH_USER_NAME}'@'localhost';
+    GRANT ALL PRIVILEGES ON \`${DB_DATABASE}\`.* TO '${BENCH_USER_NAME}'@'127.0.0.1';" 2>/dev/null
+  if ! "$MYSQL_CLIENT" --socket="$DB_SOCKET" -u"$BENCH_USER_NAME" -p"$DB_PASS" -N \
+       -e "SELECT CURRENT_USER(); SHOW GRANTS;" "$DB_DATABASE" 2>/dev/null; then
+    echo "ERROR: cannot connect as '${BENCH_USER_NAME}'"
+    exit 1
+  fi
+}
+
 init_data() {
   echo ">>> Create tables and insert data..."
   sysbench oltp_read_only --mysql-socket=$DB_SOCKET --mysql-user=$DB_USER --mysql-password=$DB_PASS \
@@ -914,6 +966,13 @@ for SIZE in "${POOL_SIZES[@]}"; do
       TIER_DATA_LOADED="1"
     fi
 
+    if [ "$BENCH_USER_MODE" != "root" ]; then
+      create_bench_user
+      "$MYSQL_CLIENT" --socket="$DB_SOCKET" -u"$DB_USER" -p"$DB_PASS" -N \
+        -e "SELECT user, host, plugin FROM mysql.user ORDER BY user, host; SHOW GRANTS FOR 'root'@'localhost'; SHOW GRANTS FOR '${BENCH_USER_NAME}'@'localhost';" \
+        > "${LOG_DIR}/Tier${SIZE}G_${TP_LABEL}.users.txt" 2>/dev/null
+    fi
+
     run_mysql_summary "${LOG_DIR}/Tier${SIZE}G_${TP_LABEL}"
 
     # 3. WARMUP
@@ -926,27 +985,31 @@ for SIZE in "${POOL_SIZES[@]}"; do
     RUN_END=$(( RUN_START + NUM_RUNS - 1 ))
     for THREAD in "${THREADS[@]}"; do
       for (( RUN=RUN_START; RUN<=RUN_END; RUN++ )); do
-        FILE_PREFIX="${LOG_DIR}/run${RUN}_${TABLE_ROWS_LABEL}_Tier${SIZE}G_${TP_LABEL}_RW_${THREAD}th"
-        echo "   >>> Testing ${THREAD} Threads (run ${RUN} of ${RUN_START}..${RUN_END})..."
+        for SB_ACCOUNT in "${BENCH_USERS[@]}"; do
+          if [ "$SB_ACCOUNT" == "bench" ]; then SB_USER="$BENCH_USER_NAME"; else SB_USER="$DB_USER"; fi
+          if [ "$BENCH_USER_MODE" == "root" ]; then USER_LABEL=""; else USER_LABEL="_${SB_ACCOUNT}"; fi
+          FILE_PREFIX="${LOG_DIR}/run${RUN}_${TABLE_ROWS_LABEL}_Tier${SIZE}G_${TP_LABEL}${USER_LABEL}_RW_${THREAD}th"
+          echo "   >>> Testing ${THREAD} Threads as ${SB_USER} (run ${RUN} of ${RUN_START}..${RUN_END})..."
 
-        start_metrics "$FILE_PREFIX"
+          start_metrics "$FILE_PREFIX"
 
-        sysbench $TEST_TYPE \
-          --mysql-socket=$DB_SOCKET \
-          --mysql-user=$DB_USER \
-          --mysql-password=$DB_PASS \
-          --mysql-db=$DB_DATABASE \
-          --tables=20 \
-          --table-size=$TABLE_ROWS \
-          --threads=$THREAD \
-          --time=$DURATION \
-          --report-interval=1 \
-          --rand-type=uniform \
-          --mysql-ssl=off \
-          run > "${FILE_PREFIX}.sysbench.txt"
+          sysbench $TEST_TYPE \
+            --mysql-socket=$DB_SOCKET \
+            --mysql-user=$SB_USER \
+            --mysql-password=$DB_PASS \
+            --mysql-db=$DB_DATABASE \
+            --tables=20 \
+            --table-size=$TABLE_ROWS \
+            --threads=$THREAD \
+            --time=$DURATION \
+            --report-interval=1 \
+            --rand-type=uniform \
+            --mysql-ssl=off \
+            run > "${FILE_PREFIX}.sysbench.txt"
 
-        stop_metrics
-        sleep 10
+          stop_metrics
+          sleep 10
+        done
       done
     done
 
