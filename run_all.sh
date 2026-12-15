@@ -46,7 +46,7 @@ done
 # Remove stale PID files from previous runs
 rm -f /tmp/mysql_benchmark.pid /tmp/iostat.pid /tmp/vmstat.pid /tmp/mpstat.pid /tmp/dstat.pid \
       /tmp/innodb.pid /tmp/lru_metrics.pid /tmp/mutex_metrics.pid /tmp/gdb.pid \
-      /tmp/thread_status_thpool.pid /tmp/thread_status_thr.pid
+      /tmp/thread_status_thpool.pid /tmp/thread_status_thr.pid /tmp/commit_status.pid
 echo "Cleanup done."
 
 # pt-summary goes to the same results directory as run_metrics.sh (--log-dir)
@@ -64,6 +64,12 @@ echo "==========================================================================
 echo "Starting benchmarks: $*"
 echo "=========================================================================="
 ./run_metrics.sh "$@"
+RC=$?
+if [ "$RC" -ne 0 ]; then
+    echo ""
+    echo "ERROR: run_metrics.sh failed with exit code $RC"
+    exit "$RC"
+fi
 
 echo ""
 echo "=========================================================================="

@@ -7,7 +7,7 @@
 #                         [--thread-pool-size-list=<off|n,...>] [--cpu-freq=<MHz>]
 #                         [--runs=<n>] [--run-start=<n>] [--datadir=<path>]
 #                         [--tp-oversub-list=<n,n,...>] [--bench-user=root|bench|both]
-#                         [--log-dir=<path>]
+#                         [--log-dir=<path>] [--tables=<n>] [--bp-instances-list=<auto|n,...>]
 #
 # Arguments:
 #   --server-dir=<path>  - (Required) Path to the server installation directory.
@@ -45,6 +45,12 @@
 #                          after the thread pool label. Data load, warmup and all
 #                          monitoring connections always use root.
 #   --log-dir=<path>     - (Optional) Results base directory (default: ./benchmark_logs)
+#   --tables=<n>         - (Optional) Number of sysbench tables (default: 20)
+#   --bp-instances-list=<list> - (Optional) Comma-separated innodb_buffer_pool_instances
+#                          values swept per buffer pool tier; "auto" leaves the option
+#                          out of my.cnf so the server picks the value. Adds
+#                          "_bpi<value>" to result file names. Without it the script
+#                          sets pool_size_GB/5 instances (1..8), file names unchanged.
 #
 # Thread pool sweep (per buffer pool tier, when the server supports a thread pool),
 # overridden by --thread-pool-size-list:
@@ -83,6 +89,13 @@ THREADS=(40 80 160 320 640 1280 2560)
 TP_SIZES=(off 40 80 120 160)
 TP_OVERSUBS=(2 3 4)
 
+# innodb_buffer_pool_instances sweep, set by --bp-instances-list;
+# "legacy" = pool_size_GB/5 clamped to 1..8, "auto" = not set (server default)
+BPI_LIST=(legacy)
+
+# Number of sysbench tables, overridden by --tables
+NUM_TABLES=20
+
 # --- DEBUG SETTINGS ---
 TABLE_ROWS=5000000
 TABLE_ROWS_LABEL="5M"   # used in result file names: run<N>_<ROWS>_*
@@ -96,6 +109,8 @@ usage() {
     echo "          [--thread-list=<n,n,...>] [--pool-size-list=<n,n,...>]" >&2
     echo "          [--thread-pool-size-list=<off|n,...>] [--cpu-freq=<MHz>]" >&2
     echo "          [--runs=<n>] [--run-start=<n>] [--datadir=<path>]" >&2
+    echo "          [--tp-oversub-list=<n,n,...>] [--bench-user=root|bench|both]" >&2
+    echo "          [--log-dir=<path>] [--tables=<n>] [--bp-instances-list=<auto|n,...>]" >&2
     exit 1
 }
 
@@ -119,6 +134,16 @@ parse_uint() {
         echo "$1"
     else
         echo "ERROR: Invalid ${2:-number}: $1" >&2
+        exit 1
+    fi
+}
+
+# Comma-separated list of integers or "auto", e.g. auto,2 -> "auto 2"
+parse_bpi_list() {
+    if [[ "$1" =~ ^(auto|[1-9][0-9]*)(,(auto|[1-9][0-9]*))*$ ]]; then
+        echo "${1//,/ }"
+    else
+        echo "ERROR: Invalid buffer pool instances list: $1 (expected comma-separated integers or \"auto\", e.g. auto,2)" >&2
         exit 1
     fi
 }
@@ -166,6 +191,8 @@ for arg in "$@"; do
         --tp-oversub-list=*) LIST=$(parse_int_list "${arg#*=}") || exit 1; TP_OVERSUBS=($LIST) ;;
         --bench-user=*)  BENCH_USER_MODE="${arg#*=}" ;;
         --log-dir=*)     BENCH_DIR="${arg#*=}"; BENCH_DIR="${BENCH_DIR%/}" ;;
+        --tables=*)      NUM_TABLES=$(parse_uint "${arg#*=}" "number of tables") || exit 1 ;;
+        --bp-instances-list=*) LIST=$(parse_bpi_list "${arg#*=}") || exit 1; BPI_LIST=($LIST) ;;
         -h|--help)       usage ;;
         *) echo "ERROR: Unknown argument: $arg" >&2; usage ;;
     esac
@@ -183,6 +210,10 @@ case "$BENCH_USER_MODE" in
     both)  BENCH_USERS=(root bench) ;;
     *) echo "ERROR: Invalid --bench-user: $BENCH_USER_MODE (expected root, bench or both)" >&2; usage ;;
 esac
+if [ "$NUM_TABLES" -lt 1 ]; then
+    echo "ERROR: --tables must be at least 1" >&2
+    exit 1
+fi
 if [ -z "$BENCH_DIR" ]; then
     echo "ERROR: --log-dir requires a non-empty path" >&2
     exit 1
@@ -251,6 +282,19 @@ tp_label() {
     if [ "$1" == "off" ]; then echo "tpoff"; else echo "tp${1%x*}_os${1#*x}"; fi
 }
 
+# "legacy" -> "" (file names unchanged), "auto" -> "_bpiauto", "2" -> "_bpi2"
+bpi_label() {
+    if [ "$1" == "legacy" ]; then echo ""; else echo "_bpi$1"; fi
+}
+
+# Server configurations per tier: every thread pool config x every buffer pool instances value
+CFG_COMBOS=()
+for TP_CONF in "${TP_CONFIGS[@]}"; do
+    for BPI_CONF in "${BPI_LIST[@]}"; do
+        CFG_COMBOS+=("${TP_CONF}|${BPI_CONF}")
+    done
+done
+
 # --- CHECK DATADIR_BASE IS ON NVME STORAGE ---
 mkdir -p "$DATADIR_BASE"
 SRC_DEV=$(df --output=source "$DATADIR_BASE" 2>/dev/null | tail -n1)
@@ -276,6 +320,8 @@ echo "CPU freq:    ${CPU_FREQ_MHZ} MHz"
 echo "Thread pool: sweep over ${TP_CONFIGS[*]} (size x oversubscribe)"
 echo "Bench user:  ${BENCH_USER_MODE} (${BENCH_USERS[*]})"
 echo "Log dir:     ${BENCH_DIR}"
+echo "Tables:      ${NUM_TABLES} x ${TABLE_ROWS} rows"
+echo "BP instances: ${BPI_LIST[*]}"
 
 MYSQLD="${SERVER_DIR}/bin/mysqld"
 MYSQL_CLIENT="${SERVER_DIR}/bin/mysql"
@@ -444,20 +490,44 @@ rm -rf "$TMP_DATADIR"
 
 check_innodb_buffer() {
     local EXPECTED_GB=$1
+    local BPI_CONF=${2:-legacy}
     echo ">>> Verifying InnoDB Buffer Pool: ${EXPECTED_GB}GB..."
 
-    local ACTUAL_BYTES=$("$MYSQL_CLIENT" -h "$DB_HOST" --port=$DB_PORT -u "$DB_USER" -p"$DB_PASS" -N -s -e "SELECT @@innodb_buffer_pool_size;")
+    local VALS
+    VALS=$("$MYSQL_CLIENT" -h "$DB_HOST" --port=$DB_PORT -u "$DB_USER" -p"$DB_PASS" -N -s \
+        -e "SELECT @@innodb_buffer_pool_size, @@innodb_buffer_pool_chunk_size, @@innodb_buffer_pool_instances;")
+    local ACTUAL_BYTES CHUNK_BYTES INSTANCES
+    read -r ACTUAL_BYTES CHUNK_BYTES INSTANCES <<< "$VALS"
+    local EXPECTED_BYTES=$(( EXPECTED_GB * 1024 * 1024 * 1024 ))
     local ACTUAL_GB=$(( ACTUAL_BYTES / 1024 / 1024 / 1024 ))
+    local ACTUAL_HUMAN
+    ACTUAL_HUMAN=$(awk -v b="$ACTUAL_BYTES" 'BEGIN { printf "%.3fG", b / 1073741824 }')
 
-    if [ "$ACTUAL_GB" -ne "$EXPECTED_GB" ]; then
+    local OK=0
+    if [ "$BPI_CONF" == "auto" ]; then
+        # With server-chosen instances the size is rounded up to a multiple of
+        # chunk_size x instances; accept anything in [expected, expected + one unit)
+        local UNIT=$(( CHUNK_BYTES * INSTANCES ))
+        if [ "$ACTUAL_BYTES" -ge "$EXPECTED_BYTES" ] && [ "$ACTUAL_BYTES" -lt $(( EXPECTED_BYTES + UNIT )) ]; then
+            OK=1
+        fi
+    elif [ "$ACTUAL_GB" -eq "$EXPECTED_GB" ]; then
+        OK=1
+    fi
+
+    if [ "$OK" != "1" ]; then
         echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
-        echo "CRITICAL ERROR: Buffer Pool is ${ACTUAL_GB}GB (Expected ${EXPECTED_GB}GB)"
+        echo "CRITICAL ERROR: Buffer Pool is ${ACTUAL_HUMAN} (Expected ${EXPECTED_GB}GB)"
         echo "Aborting entire benchmark script immediately."
         echo "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"
         exit 1
     fi
 
-    echo "Verification successful: Buffer Pool is ${ACTUAL_GB}GB."
+    if [ "$ACTUAL_BYTES" -ne "$EXPECTED_BYTES" ]; then
+        echo "Verification successful: Buffer Pool is ${ACTUAL_HUMAN} (requested ${EXPECTED_GB}G, rounded up by the server to a multiple of chunk_size x instances = ${CHUNK_BYTES} x ${INSTANCES})."
+    else
+        echo "Verification successful: Buffer Pool is ${ACTUAL_HUMAN}."
+    fi
 }
 
 check_vars_status() {
@@ -494,6 +564,8 @@ generate_config() {
     local SIZE=$1
     local DATADIR=$2
     local TP_CONF=$3     # "off" or "<thread_pool_size>x<thread_pool_oversubscribe>"
+    local BPI_CONF=$4    # "legacy", "auto" or a number of buffer pool instances
+    local CFG_LABEL=$5   # configuration label used in log file names
     local CFG="/tmp/$CONFIG_NAME"
     rm -f "$CFG"
 
@@ -627,7 +699,11 @@ generate_config() {
     echo "innodb_redo_log_capacity = 4G" >> "$CFG"
     echo "innodb_change_buffering = none" >> "$CFG"
     echo "innodb_flush_method = O_DIRECT" >> "$CFG"
-    echo "innodb_buffer_pool_instances    = $INSTANCES" >> "$CFG"
+    case "$BPI_CONF" in
+        legacy) echo "innodb_buffer_pool_instances    = $INSTANCES" >> "$CFG" ;;
+        auto)   echo "# innodb_buffer_pool_instances not set: server default" >> "$CFG" ;;
+        *)      echo "innodb_buffer_pool_instances    = $BPI_CONF" >> "$CFG" ;;
+    esac
 
     # Percona Server specific settings
     # if [[ "$DBMS_NAME" == "percona-server" ]]; then
@@ -637,7 +713,7 @@ generate_config() {
     # 4. Deploy Config
     mkdir -p "$CONFIG_DIR"
     cp "$CFG" "$CONFIG_PATH"
-    cp "$CFG" "${LOG_DIR}/Tier${SIZE}G_$(tp_label "$TP_CONF").cnf.txt"
+    cp "$CFG" "${LOG_DIR}/Tier${SIZE}G_${CFG_LABEL}.cnf.txt"
 
     chmod 644 "$CONFIG_PATH"
 }
@@ -848,6 +924,38 @@ FROM performance_schema.tp_thread_state;"
     echo $! > /tmp/thread_status_thr.pid
 }
 
+# Server-side commit counters sampled every second; commits_per_sec is the
+# Com_commit delta divided by the measured time between samples
+start_commit_status() {
+    local PREFIX=$1
+    local OUT="${PREFIX}.commits.txt"
+    echo "Commits per second -> ${OUT}"
+
+    (
+        printf "timestamp\tCom_commit\tCom_rollback\tHandler_commit\tcommits_per_sec\n" > "$OUT"
+        PREV_TS=""
+        PREV_C=""
+        while :; do
+            TS=$(date +%s.%3N)
+            read -r C R H < <("$MYSQL_CLIENT" -h "$DB_HOST" --port=$DB_PORT -u "$DB_USER" -p"$DB_PASS" -N -B -e \
+                "SHOW GLOBAL STATUS WHERE Variable_name IN ('Com_commit', 'Com_rollback', 'Handler_commit')" 2>/dev/null \
+                | awk '{ v[$1] = $2 } END { print v["Com_commit"], v["Com_rollback"], v["Handler_commit"] }')
+            if [[ "$C" =~ ^[0-9]+$ ]]; then
+                CPS=""
+                if [ -n "$PREV_C" ]; then
+                    CPS=$(awk -v c="$C" -v pc="$PREV_C" -v t="$TS" -v pt="$PREV_TS" \
+                        'BEGIN { d = t - pt; if (d > 0) printf "%.1f", (c - pc) / d }')
+                fi
+                printf "%s\t%s\t%s\t%s\t%s\n" "$TS" "$C" "$R" "$H" "$CPS" >> "$OUT"
+                PREV_C="$C"
+                PREV_TS="$TS"
+            fi
+            sleep 1
+        done
+    ) &
+    echo $! > /tmp/commit_status.pid
+}
+
 start_metrics() {
     local PREFIX=$1
     echo " --- START METRICS ---"
@@ -865,13 +973,14 @@ start_metrics() {
     # pt-pmp stack profiling disabled
     #start_gdb_snapshots "$PREFIX"
     start_thread_status "$PREFIX"
+    start_commit_status "$PREFIX"
 }
 
 stop_metrics() {
     # Stop all monitoring processes
     local pids_to_kill=""
 
-    for pidfile in /tmp/iostat.pid /tmp/vmstat.pid /tmp/mpstat.pid /tmp/dstat.pid /tmp/innodb.pid /tmp/lru_metrics.pid /tmp/mutex_metrics.pid /tmp/gdb.pid /tmp/thread_status_thpool.pid /tmp/thread_status_thr.pid; do
+    for pidfile in /tmp/iostat.pid /tmp/vmstat.pid /tmp/mpstat.pid /tmp/dstat.pid /tmp/innodb.pid /tmp/lru_metrics.pid /tmp/mutex_metrics.pid /tmp/gdb.pid /tmp/thread_status_thpool.pid /tmp/thread_status_thr.pid /tmp/commit_status.pid; do
         if [ -f "$pidfile" ]; then
             pids_to_kill="$pids_to_kill $(cat $pidfile)"
         fi
@@ -891,7 +1000,7 @@ stop_metrics() {
     fi
 
     # Clean up PID files
-    rm -f /tmp/iostat.pid /tmp/vmstat.pid /tmp/mpstat.pid /tmp/dstat.pid /tmp/innodb.pid /tmp/lru_metrics.pid /tmp/mutex_metrics.pid /tmp/gdb.pid /tmp/thread_status_thpool.pid /tmp/thread_status_thr.pid
+    rm -f /tmp/iostat.pid /tmp/vmstat.pid /tmp/mpstat.pid /tmp/dstat.pid /tmp/innodb.pid /tmp/lru_metrics.pid /tmp/mutex_metrics.pid /tmp/gdb.pid /tmp/thread_status_thpool.pid /tmp/thread_status_thr.pid /tmp/commit_status.pid
 }
 
 trap 'stop_metrics; stop_server' EXIT
@@ -917,7 +1026,7 @@ create_bench_user() {
 init_data() {
   echo ">>> Create tables and insert data..."
   sysbench oltp_read_only --mysql-socket=$DB_SOCKET --mysql-user=$DB_USER --mysql-password=$DB_PASS \
-    --mysql-db=$DB_DATABASE --tables=20 --table-size=$TABLE_ROWS --threads=64 prepare
+    --mysql-db=$DB_DATABASE --tables=$NUM_TABLES --table-size=$TABLE_ROWS --threads=64 prepare
 }
 
 # --- EXECUTION LOOP ---
@@ -933,13 +1042,15 @@ for SIZE in "${POOL_SIZES[@]}"; do
   TIER_DATA_LOADED="0"
 
   # 2. Thread pool sweep: restart the server with a new config for each entry
-  for TP_CONF in "${TP_CONFIGS[@]}"; do
-    TP_LABEL=$(tp_label "$TP_CONF")
+  for COMBO in "${CFG_COMBOS[@]}"; do
+    TP_CONF="${COMBO%|*}"
+    BPI_CONF="${COMBO#*|}"
+    TP_LABEL="$(tp_label "$TP_CONF")$(bpi_label "$BPI_CONF")"
     echo "---------------------------------------------------------"
-    echo ">>> TIER: ${SIZE}GB | THREAD POOL: ${TP_CONF} <<<"
+    echo ">>> TIER: ${SIZE}GB | THREAD POOL: ${TP_CONF} | BP INSTANCES: ${BPI_CONF} <<<"
     echo "---------------------------------------------------------"
 
-    generate_config $SIZE "$TIER_DATADIR" "$TP_CONF"
+    generate_config $SIZE "$TIER_DATADIR" "$TP_CONF" "$BPI_CONF" "$TP_LABEL"
 
     echo "Starting server with the new config..."
     start_server "$TIER_DATADIR" "$CONFIG_PATH"
@@ -957,7 +1068,8 @@ for SIZE in "${POOL_SIZES[@]}"; do
     fi
 
     echo "Server started with custom config."
-    check_innodb_buffer $SIZE
+    check_innodb_buffer $SIZE "$BPI_CONF"
+    echo ">>> innodb_buffer_pool_instances = $("$MYSQL_CLIENT" -h "$DB_HOST" --port=$DB_PORT -u "$DB_USER" -p"$DB_PASS" -N -s -e "SELECT @@innodb_buffer_pool_instances;" 2>/dev/null) (requested: ${BPI_CONF})"
     enable_innodb_metrics
     check_vars_status "${LOG_DIR}/Tier${SIZE}G_${TP_LABEL}"
 
@@ -978,7 +1090,7 @@ for SIZE in "${POOL_SIZES[@]}"; do
     # 3. WARMUP
     echo ">>> Warmup: Dirty Writes (${WARMUP_TIME}s)..."
     sysbench oltp_read_write --mysql-socket=$DB_SOCKET --mysql-user=$DB_USER --mysql-password=$DB_PASS \
-        --mysql-db=$DB_DATABASE --tables=20 --table-size=$TABLE_ROWS --threads=64 --time=$WARMUP_TIME run
+        --mysql-db=$DB_DATABASE --tables=$NUM_TABLES --table-size=$TABLE_ROWS --threads=64 --time=$WARMUP_TIME run
     TEST_TYPE="oltp_read_write"
 
     # 4. MEASUREMENT (NUM_RUNS runs per thread count for stability)
@@ -998,7 +1110,7 @@ for SIZE in "${POOL_SIZES[@]}"; do
             --mysql-user=$SB_USER \
             --mysql-password=$DB_PASS \
             --mysql-db=$DB_DATABASE \
-            --tables=20 \
+            --tables=$NUM_TABLES \
             --table-size=$TABLE_ROWS \
             --threads=$THREAD \
             --time=$DURATION \

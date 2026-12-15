@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import mean
 
 NAME_RE = re.compile(
-    r"^run(?P<run>\d+)_(?P<rows>[^_]+)_(?P<tier>Tier\d+G)_(?P<tp>tp[^_]+(?:_os\d+)?)"
+    r"^run(?P<run>\d+)_(?P<rows>[^_]+)_(?P<tier>Tier\d+G)_(?P<tp>tp[^_]+(?:_os\d+)?(?:_bpi[0-9a-z]+)?)"
     r"_(?P<user>root|bench)_RW_(?P<threads>\d+)th\.sysbench\.txt$")
 
 
